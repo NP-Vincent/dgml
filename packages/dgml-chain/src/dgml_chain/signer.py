@@ -64,11 +64,17 @@ def keyring_address(service: str = DEFAULT_SERVICE, account: str = DEFAULT_ACCOU
 def _eth_account_tx(unsigned: dict[str, Any]) -> dict[str, Any]:
     """Translate an unsigned-tx dict (from ``tx.build_unsigned_tx``) to the
     camelCase shape ``eth_account`` expects."""
+    from eth_utils.address import to_checksum_address
+
+    to = unsigned["to"]
     tx: dict[str, Any] = {
         "chainId": int(unsigned["chain_id"]),
         "nonce": int(unsigned["nonce"]),
         "gas": int(unsigned["gas"]),
-        "to": unsigned["to"],
+        # eth_account requires the `to` field in EIP-55 checksum form; chain
+        # configs and RPC receipts routinely carry lowercase, so normalize at
+        # this single translation point. None/empty stays for creation txs.
+        "to": to_checksum_address(to) if to else to,
         "value": int(unsigned.get("value", 0)),
         "data": unsigned["data"],
     }

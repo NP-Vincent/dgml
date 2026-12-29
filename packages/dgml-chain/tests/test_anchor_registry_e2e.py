@@ -49,6 +49,7 @@ from dgml_chain.rpc import EvmRpc
 from dgml_chain.signer import _eth_account_tx
 from dgml_chain.tx import build_unsigned_tx
 from eth_account import Account
+from eth_utils.address import to_checksum_address
 
 RPC_URL = os.environ.get("DGML_ANVIL_RPC", "")
 TEST_KEY = os.environ.get("DGML_ANCHOR_TEST_KEY", "")
@@ -63,6 +64,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+_UNSET: Any = object()
+
+
 class Rig:
     """Sender + contract over the real JSON-RPC client and tx builder."""
 
@@ -70,7 +74,7 @@ class Rig:
         self.rpc = EvmRpc(RPC_URL)
         self.acct = Account.from_key(TEST_KEY)
         self.chain_id = self.rpc.chain_id()
-        self.address = DEPLOYED or self._deploy()
+        self.address = to_checksum_address(DEPLOYED or self._deploy())
         self.anchor = AnchorContract(self.rpc, self.address)
 
     def _deploy(self) -> str:
@@ -79,14 +83,16 @@ class Rig:
             bytecode = "0x" + bytecode
         return str(self.send(bytecode, to=None)["contractAddress"])
 
-    def send(self, data: str, to: str | None = None, key: str = TEST_KEY) -> dict[str, Any]:
+    def send(self, data: str, to: Any = _UNSET, key: str = TEST_KEY) -> dict[str, Any]:
+        # Default target is the anchor contract; to=None means a creation tx.
+        target: str | None = self.address if to is _UNSET else to
         from_address = Account.from_key(key).address
         # to=None is a creation transaction; build_unsigned_tx is typed for
         # anchor writes (always to the contract) but passes None through fine.
         unsigned = build_unsigned_tx(
             self.rpc,
             from_address=from_address,
-            to=to,  # type: ignore[arg-type]
+            to=target,  # type: ignore[arg-type]
             data=data,
             chain_id=self.chain_id,
         )
@@ -167,6 +173,32 @@ def test_record_lifecycle(rig: Rig) -> None:
     assert rig.anchor.get_records(rid, checksum="ab" * 32)[0]["uri"] == node_uri
 
 
+def _send_expect_receipt(rig: Rig, data: str, key: str) -> dict[str, Any]:
+    """Sign + broadcast directly (fixed gas), bypassing build_unsigned_tx:
+    eth_estimateGas raises with the revert reason on calls that are meant to
+    revert, so negative-path tests must not pre-estimate. Anvil surfaces the
+    revert as ``execution reverted: <reason>`` from estimateGas — good
+    enough for humans; this helper proves the on-chain receipt instead."""
+    acct = Account.from_key(key)
+    nonce = rig.rpc.get_transaction_count(acct.address, "pending")
+    signed = acct.sign_transaction(
+        {
+            "chainId": rig.chain_id,
+            "nonce": nonce,
+            "gas": 500_000,
+            "to": to_checksum_address(rig.address),
+            "value": 0,
+            "data": data,
+            "type": 2,
+            "maxFeePerGas": 2 * 10**9,
+            "maxPriorityFeePerGas": 10**9,
+        }
+    )
+    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+    tx_hash = rig.rpc.send_raw_transaction("0x" + bytes(raw).hex())
+    return _wait(rig.rpc, tx_hash)
+
+
 def test_role_gating(rig: Rig) -> None:
     if not TEST_KEY2:
         pytest.skip("DGML_ANCHOR_TEST_KEY2 not set")
@@ -178,16 +210,8 @@ def test_role_gating(rig: Rig) -> None:
         registry_id=rid, uri="dgmlx://other/x", checksum=root, checksum_algo="sha256", metadata="{}"
     )
 
-    # Without a role the write reverts.
-    from_address = acct2
-    unsigned = build_unsigned_tx(
-        rig.rpc, from_address=from_address, to=rig.address, data=data, chain_id=rig.chain_id
-    )
-    signed = Account.from_key(TEST_KEY2).sign_transaction(_eth_account_tx(unsigned))
-    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
-    tx_hash = rig.rpc.send_raw_transaction("0x" + bytes(raw).hex())
-    receipt = _wait(rig.rpc, tx_hash)
-    assert receipt["status"] == "0x0", "unauthorized addRecord should revert"
+    # Without a role the write reverts on-chain.
+    assert _send_expect_receipt(rig, data, TEST_KEY2)["status"] == "0x0"
 
     rig.send(encode_grant_role(rid, root, acct2, "editor"))
     rig.send(data, key=TEST_KEY2)
@@ -195,17 +219,10 @@ def test_role_gating(rig: Rig) -> None:
 
 
 def test_duplicate_registry_reverts(rig: Rig) -> None:
-    unsigned = build_unsigned_tx(
-        rig.rpc,
-        from_address=rig.acct.address,
-        to=rig.address,
-        data=encode_add_registry("dgml-e2e-registry", "dupe", "{}"),
-        chain_id=rig.chain_id,
+    receipt = _send_expect_receipt(
+        rig, encode_add_registry("dgml-e2e-registry", "dupe", "{}"), TEST_KEY
     )
-    signed = Account.from_key(TEST_KEY).sign_transaction(_eth_account_tx(unsigned))
-    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
-    tx_hash = rig.rpc.send_raw_transaction("0x" + bytes(raw).hex())
-    assert _wait(rig.rpc, tx_hash)["status"] == "0x0"
+    assert receipt["status"] == "0x0"
 
 
 def _wait(rpc: EvmRpc, tx_hash: str) -> dict[str, Any]:

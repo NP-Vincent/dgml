@@ -55,6 +55,16 @@ def test_sign_tx_refuses_mismatched_from() -> None:
         signer.sign_tx(_UNSIGNED, expected_from="0x" + "11" * 20)
 
 
+def test_lowercase_to_is_checksum_normalized() -> None:
+    # eth_account rejects non-EIP-55 `to` values; chain configs and RPC
+    # receipts commonly carry lowercase, so _eth_account_tx must normalize.
+    lower = {**_UNSIGNED, "to": "0xdc64a140aa3e981100a9beca4e685f962f0cf6c9"}
+    tx = signer._eth_account_tx(lower)
+    assert tx["to"] == "0xDc64a140Aa3E981100a9becA4E685f962f0cF6C9"
+    out = signer.sign_tx(lower, expected_from=_ADDR)
+    assert out["signed_tx"].startswith("0x02")
+
+
 def test_legacy_tx_signs() -> None:
     legacy = {
         "chain_id": 1337,
